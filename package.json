@@ -1,0 +1,10 @@
+{
+  "name": "version-increment",
+  "version": "1.0",
+  "private": true,
+  "scripts": {
+    "version:increment": "bash scripts/update-version.sh increment",
+    "version:release": "bash scripts/update-version.sh release",
+    "version:hotfix": "bash scripts/update-version.sh hotfix"
+  }
+}

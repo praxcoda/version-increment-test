@@ -1,0 +1,107 @@
+
+name: Release Cut
+
+on:
+  create:
+
+permissions:
+  contents: read
+
+jobs:
+  release-cut:
+    if: |
+      github.event.ref_type == 'branch' &&
+      startsWith(github.event.ref, 'release/')
+
+    runs-on: ubuntu-latest
+
+    concurrency:
+      group: version-${{ github.event.ref }}
+      queue: max
+
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.VERSION_BOT_APP_ID }}
+          private-key: ${{ secrets.VERSION_BOT_PRIVATE_KEY }}
+
+      - name: Checkout release branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.ref }}
+          token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
+
+      - name: Validate and update version
+        env:
+          TARGET_BRANCH: ${{ github.event.ref }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$TARGET_BRANCH" =~ ^release/([0-9]+)\.([0-9]+)\.([0-9]+)\.0$ ]]; then
+            echo "::error::Invalid release branch name: $TARGET_BRANCH"
+            exit 1
+          fi
+
+          TARGET_VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}.0"
+
+          IFS='.' read -r TARGET_A TARGET_B TARGET_C TARGET_D <<< "$TARGET_VERSION"
+
+          if (( TARGET_C == 0 )); then
+            MODE="release"
+            SOURCE_BRANCH="main"
+          else
+            MODE="hotfix"
+            SOURCE_BRANCH="release/${TARGET_A}.${TARGET_B}.0.0"
+          fi
+
+          git fetch origin "$SOURCE_BRANCH"
+
+          # The newly created branch must originate from its
+          # expected source branch.
+          if ! git merge-base --is-ancestor HEAD "origin/$SOURCE_BRANCH"; then
+            echo "::error::Branch must be created from $SOURCE_BRANCH"
+            exit 1
+          fi
+
+          git config user.name "version-bot[bot]"
+          git config user.email "version-bot[bot]@users.noreply.github.com"
+
+          for attempt in 1 2 3 4 5; do
+            git fetch origin "$TARGET_BRANCH"
+            git checkout -B version-update "origin/$TARGET_BRANCH"
+
+            CURRENT_VERSION=$(jq -er '.version' version.json)
+
+            # Makes a rerun safe after a successful update.
+            if [[ "$CURRENT_VERSION" == "$TARGET_VERSION" ]]; then
+              echo "Version already updated: $TARGET_VERSION"
+              exit 0
+            fi
+
+            chmod +x scripts/update-version.sh
+            ./scripts/update-version.sh "$MODE"
+
+            NEW_VERSION=$(jq -er '.version' version.json)
+
+            if [[ "$NEW_VERSION" != "$TARGET_VERSION" ]]; then
+              echo "::error::Expected $TARGET_VERSION but generated $NEW_VERSION"
+              exit 1
+            fi
+
+            git add version.json
+            git commit -m "chore: release version $NEW_VERSION [skip ci]"
+
+            if git push origin HEAD:"refs/heads/$TARGET_BRANCH"; then
+              echo "Release version successfully updated: $NEW_VERSION"
+              exit 0
+            fi
+
+            echo "Push failed. Retrying..."
+            sleep 2
+          done
+
+          echo "::error::Release version update failed after 5 attempts."
+          exit 1

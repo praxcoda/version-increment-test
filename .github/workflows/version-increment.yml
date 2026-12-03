@@ -1,0 +1,74 @@
+
+name: Version Increment
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: read
+
+jobs:
+  increment:
+    if: |
+      github.event.pull_request.merged == true &&
+      (
+        github.event.pull_request.base.ref == 'main' ||
+        startsWith(github.event.pull_request.base.ref, 'release/')
+      )
+
+    runs-on: ubuntu-latest
+
+    concurrency:
+      group: version-${{ github.event.pull_request.base.ref }}
+      queue: max
+
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.VERSION_BOT_APP_ID }}
+          private-key: ${{ secrets.VERSION_BOT_PRIVATE_KEY }}
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
+
+      - name: Increment version
+        env:
+          TARGET_BRANCH: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "version-bot[bot]"
+          git config user.email "version-bot[bot]@users.noreply.github.com"
+
+          for attempt in 1 2 3 4 5; do
+            echo "Version update attempt: $attempt"
+
+            git fetch origin "$TARGET_BRANCH"
+
+            git checkout -B version-update "origin/$TARGET_BRANCH"
+
+            chmod +x scripts/update-version.sh
+            ./scripts/update-version.sh increment
+
+            git add version.json
+
+            git commit -m "chore: increment version [skip ci]"
+
+            if git push origin HEAD:"refs/heads/$TARGET_BRANCH"; then
+              echo "Version successfully updated."
+              exit 0
+            fi
+
+            echo "Push failed. Retrying with latest branch state."
+            sleep 2
+          done
+
+          echo "::error::Could not update version after 5 attempts."
+          exit 1
